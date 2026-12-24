@@ -2,6 +2,10 @@ App(
     appid="timer_clock",
     name="Timer Clock",
 	fap_icon-"timer_clock.png,
+	fap_author="dasander87"
+	fap_description="Count up/down timer"
+	fap_weburl="https://github.com/dasander87/timer_clock.git"
+	fap_category="Tools"
     apptype=FlipperAppType.EXTERNAL,
     entry_point="timer_clock_app",
     requires=[
