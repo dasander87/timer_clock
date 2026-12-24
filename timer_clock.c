@@ -70,6 +70,14 @@ static uint32_t timer_clock_combine_hms(uint8_t h, uint8_t m, uint8_t s) {
     return ((uint32_t)h * 3600U) + ((uint32_t)m * 60U) + (uint32_t)s;
 }
 
+static void timer_clock_set_backlight_lock(TimerClockApp* app, bool keep_on) {
+    if(keep_on) {
+        notification_message(app->notifications, &sequence_display_backlight_enforce_on);
+    } else {
+        notification_message(app->notifications, &sequence_display_backlight_enforce_auto);
+    }
+}
+
 static void timer_clock_trigger_alert(TimerClockApp* app) {
     app->alert_active = true;
     notification_message(app->notifications, &sequence_blink_red_100);
@@ -90,6 +98,7 @@ static void timer_clock_tick_callback(void* ctx) {
             app->countdown_seconds--;
             if(app->countdown_seconds == 0) {
                 app->running = false;
+                timer_clock_set_backlight_lock(app, false);
                 timer_clock_trigger_alert(app);
             }
         }
@@ -216,6 +225,7 @@ static void timer_clock_app_free(TimerClockApp* app) {
     view_port_free(app->view_port);
     furi_record_close(RECORD_GUI);
 
+    notification_message(app->notifications, &sequence_display_backlight_enforce_auto);
     furi_record_close(RECORD_NOTIFICATION);
     furi_message_queue_free(app->event_queue);
     free(app);
@@ -274,6 +284,7 @@ int32_t timer_clock_app(void* p) {
                 case InputKeyDown:
                     app->running = false;
                     app->alert_active = false;
+                    timer_clock_set_backlight_lock(app, false);
                     if(app->mode == TimerModeCountdown) {
                         app->countdown_seconds = app->preset_seconds;
                     } else {
@@ -284,11 +295,14 @@ int32_t timer_clock_app(void* p) {
                     if(app->alert_active) {
                         app->alert_active = false;
                         app->countdown_seconds = app->preset_seconds;
+                        timer_clock_set_backlight_lock(app, false);
                     } else if(app->mode == TimerModeCountdown && app->countdown_seconds == 0) {
                         app->countdown_seconds = app->preset_seconds;
                         app->running = true;
+                        timer_clock_set_backlight_lock(app, true);
                     } else {
                         app->running = !app->running;
+                        timer_clock_set_backlight_lock(app, app->running);
                     }
                     break;
                 case InputKeyBack:
