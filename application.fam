@@ -1,0 +1,15 @@
+App(
+    appid="timer_clock",
+    name="Timer Clock",
+	fap_icon-"timer_clock.png,
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="timer_clock_app",
+    requires=[
+        "gui",
+        "notification",
+    ],
+    stack_size=2 * 1024,
+    fap_category="Tools",
+    fap_version=(1, 0),
+    fap_description="Count-up and count-down timer clock",
+)
