@@ -2,283 +2,307 @@
 #include <furi_hal.h>
 #include <gui/gui.h>
 #include <input/input.h>
-#include <notification/notification.h>
 #include <notification/notification_messages.h>
-#include <stdlib.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 
-#define TAG "TimerClock"
-#define TICK_MS 100U
-#define MAX_SECONDS (99U * 3600U + 59U * 60U + 59U)
-
 typedef enum {
-    ModeCountUp,
-    ModeCountDown,
+    TimerModeCountdown = 0,
+    TimerModeStopwatch = 1,
 } TimerMode;
 
 typedef enum {
-    EditHours,
-    EditMinutes,
-    EditSeconds,
-    EditCount,
+    EditFieldHours = 0,
+    EditFieldMinutes = 1,
+    EditFieldSeconds = 2,
+    EditFieldCount = 3,
 } EditField;
 
 typedef struct {
-    FuriMutex* mutex;
-    FuriTimer* timer;
+    Gui* gui;
+    ViewPort* view_port;
+    FuriMessageQueue* event_queue;
+    FuriTimer* tick_timer;
     NotificationApp* notifications;
 
     TimerMode mode;
     bool running;
-    bool finished;
-    bool editing;
+    bool is_editing;
     EditField edit_field;
 
-    uint32_t elapsed_ms;      /* Used in ModeCountUp */
-    uint32_t remaining_ms;    /* Used in ModeCountDown */
-    uint32_t preset_seconds;  /* Target duration for ModeCountDown */
-} TimerApp;
+    uint32_t countdown_seconds;
+    uint32_t preset_seconds;
+    uint32_t stopwatch_seconds;
+    bool alert_active;
+} TimerClockApp;
 
-static void timer_clock_notify_done(TimerApp* app) {
-    if(!app->notifications) return;
-
-    static const NotificationSequence seq_done = {
-        &message_red_255,
-        &message_vibro_on,
-        &message_note_a5,
-        &message_delay_250,
-        &message_sound_off,
-        &message_vibro_off,
-        &message_delay_50,
-        &message_red_255,
-        &message_vibro_on,
-        &message_note_a5,
-        &message_delay_250,
-        &message_sound_off,
-        &message_vibro_off,
-        &message_blink_stop,
-        NULL,
-    };
-
-    notification_message(app->notifications, &seq_done);
+static void draw_editable_segment(
+    Canvas* canvas,
+    uint8_t x,
+    uint8_t y,
+    uint8_t width,
+    uint8_t height,
+    const char* text,
+    bool selected) {
+    if(selected) {
+        canvas_set_color(canvas, ColorBlack);
+        canvas_draw_rbox(canvas, x - 2, y - height + 2, width + 4, height + 2, 2);
+        canvas_set_color(canvas, ColorWhite);
+        canvas_draw_str(canvas, x, y, text);
+        canvas_set_color(canvas, ColorBlack);
+    } else {
+        canvas_set_color(canvas, ColorBlack);
+        canvas_draw_str(canvas, x, y, text);
+    }
 }
 
-static void timer_clock_tick_cb(void* ctx) {
-    TimerApp* app = ctx;
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
+static void timer_clock_split_hms(uint32_t total_sec, uint8_t* h, uint8_t* m, uint8_t* s) {
+    if(total_sec > 359999U) {
+        total_sec = 359999U;
+    }
+    *h = (uint8_t)(total_sec / 3600U);
+    *m = (uint8_t)((total_sec % 3600U) / 60U);
+    *s = (uint8_t)(total_sec % 60U);
+}
 
-    if(app->running) {
-        if(app->mode == ModeCountUp) {
-            uint32_t max_ms = MAX_SECONDS * 1000U;
-            if(app->elapsed_ms + TICK_MS >= max_ms) {
-                app->elapsed_ms = max_ms;
+static uint32_t timer_clock_combine_hms(uint8_t h, uint8_t m, uint8_t s) {
+    return ((uint32_t)h * 3600U) + ((uint32_t)m * 60U) + (uint32_t)s;
+}
+
+static void timer_clock_trigger_alert(TimerClockApp* app) {
+    app->alert_active = true;
+    notification_message(app->notifications, &sequence_blink_red_100);
+    notification_message(app->notifications, &sequence_single_vibro);
+    notification_message(app->notifications, &sequence_audiovisual_alert);
+}
+
+static void timer_clock_tick_callback(void* ctx) {
+    TimerClockApp* app = ctx;
+    if(!app->running || app->is_editing) {
+        return;
+    }
+
+    if(app->mode == TimerModeStopwatch) {
+        app->stopwatch_seconds++;
+    } else {
+        if(app->countdown_seconds > 0) {
+            app->countdown_seconds--;
+            if(app->countdown_seconds == 0) {
                 app->running = false;
-            } else {
-                app->elapsed_ms += TICK_MS;
-            }
-        } else {
-            if(app->remaining_ms <= TICK_MS) {
-                app->remaining_ms = 0;
-                app->running = false;
-                app->finished = true;
-                timer_clock_notify_done(app);
-            } else {
-                app->remaining_ms -= TICK_MS;
+                timer_clock_trigger_alert(app);
             }
         }
     }
 
-    furi_mutex_release(app->mutex);
+    view_port_update(app->view_port);
 }
 
-static void timer_clock_adjust_field(TimerApp* app, int delta) {
-    uint32_t h = app->preset_seconds / 3600U;
-    uint32_t m = (app->preset_seconds % 3600U) / 60U;
-    uint32_t s = app->preset_seconds % 60U;
-
-    if(app->edit_field == EditHours) {
-        int nh = ((int)h + delta) % 100;
-        if(nh < 0) nh += 100;
-        h = (uint32_t)nh;
-    } else if(app->edit_field == EditMinutes) {
-        int nm = ((int)m + delta) % 60;
-        if(nm < 0) nm += 60;
-        m = (uint32_t)nm;
-    } else if(app->edit_field == EditSeconds) {
-        int ns = ((int)s + delta) % 60;
-        if(ns < 0) ns += 60;
-        s = (uint32_t)ns;
-    }
-
-    app->preset_seconds = h * 3600U + m * 60U + s;
-    if(app->preset_seconds == 0) {
-        app->preset_seconds = 60U; /* Keep a sensible non-zero default */
-    }
-    app->remaining_ms = app->preset_seconds * 1000U;
-    app->finished = false;
-}
-
-static void timer_clock_draw_cb(Canvas* canvas, void* ctx) {
-    TimerApp* app = ctx;
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
+static void timer_clock_draw_callback(Canvas* canvas, void* ctx) {
+    TimerClockApp* app = ctx;
 
     canvas_clear(canvas);
-    canvas_set_color(canvas, ColorBlack);
+    canvas_set_font(canvas, FontPrimary);
 
-    /* Header */
-    canvas_set_font(canvas, FontSecondary);
-    const char* mode_label = (app->mode == ModeCountUp) ? "MODE: COUNT UP" : "MODE: COUNT DOWN";
-    canvas_draw_str(canvas, 2, 10, mode_label);
+    const char* title = (app->mode == TimerModeCountdown) ? "Timer (Down)" : "Timer (Up)";
+    canvas_draw_str(canvas, 4, 12, title);
 
-    const char* state_label = app->finished ? "DONE" : (app->running ? "RUN" : (app->editing ? "EDIT" : "IDLE"));
-    canvas_draw_str_aligned(canvas, 126, 10, AlignRight, AlignBottom, state_label);
+    uint32_t display_sec = (app->mode == TimerModeCountdown) ?
+        (app->is_editing ? app->preset_seconds : app->countdown_seconds) :
+        app->stopwatch_seconds;
 
-    canvas_draw_line(canvas, 0, 13, 128, 13);
+    uint8_t h = 0, m = 0, s = 0;
+    timer_clock_split_hms(display_sec, &h, &m, &s);
 
-    /* Compute displayed time */
-    uint32_t total_ms = (app->mode == ModeCountUp) ? app->elapsed_ms : app->remaining_ms;
-    uint32_t tenths = (total_ms / 100U) % 10U;
-    uint32_t total_sec = total_ms / 1000U;
-    uint32_t hours = total_sec / 3600U;
-    uint32_t mins = (total_sec % 3600U) / 60U;
-    uint32_t secs = total_sec % 60U;
-
-    char clock_buf[24];
-    snprintf(clock_buf, sizeof(clock_buf), "%02lu:%02lu:%02lu.%lu",
-             (unsigned long)hours,
-             (unsigned long)mins,
-             (unsigned long)secs,
-             (unsigned long)tenths);
+    char h_buf[4], m_buf[4], s_buf[4];
+    snprintf(h_buf, sizeof(h_buf), "%02u", h);
+    snprintf(m_buf, sizeof(m_buf), "%02u", m);
+    snprintf(s_buf, sizeof(s_buf), "%02u", s);
 
     canvas_set_font(canvas, FontBigNumbers);
-    canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, clock_buf);
+    const uint8_t y = 40;
+    const uint8_t seg_w = 22;
+    const uint8_t seg_h = 18;
+    const uint8_t h_x = 10;
+    const uint8_t c1_x = 36;
+    const uint8_t m_x = 46;
+    const uint8_t c2_x = 72;
+    const uint8_t s_x = 82;
 
-    /* Edit field indicator underline */
-    if(app->mode == ModeCountDown && app->editing) {
-        canvas_set_font(canvas, FontSecondary);
-        const char* field_hint = "Field: ";
-        const char* field_name = (app->edit_field == EditHours) ? "HH" :
-                                 (app->edit_field == EditMinutes) ? "MM" : "SS";
-        char hint_buf[24];
-        snprintf(hint_buf, sizeof(hint_buf), "%s%s (Left/Right)", field_hint, field_name);
-        canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignCenter, hint_buf);
-    }
+    bool edit_h = app->is_editing && (app->mode == TimerModeCountdown) && (app->edit_field == EditFieldHours);
+    bool edit_m = app->is_editing && (app->mode == TimerModeCountdown) && (app->edit_field == EditFieldMinutes);
+    bool edit_s = app->is_editing && (app->mode == TimerModeCountdown) && (app->edit_field == EditFieldSeconds);
 
-    /* Footer controls */
+    draw_editable_segment(canvas, h_x, y, seg_w, seg_h, h_buf, edit_h);
+    canvas_draw_str(canvas, c1_x, y, ":");
+    draw_editable_segment(canvas, m_x, y, seg_w, seg_h, m_buf, edit_m);
+    canvas_draw_str(canvas, c2_x, y, ":");
+    draw_editable_segment(canvas, s_x, y, seg_w, seg_h, s_buf, edit_s);
+
     canvas_set_font(canvas, FontSecondary);
-    if(app->editing) {
-        canvas_draw_str(canvas, 2, 62, "U/D:Adj L/R:Fld OK:Save");
-    } else if(app->mode == ModeCountDown) {
-        canvas_draw_str(canvas, 2, 62, "OK:Run L/R:Mode U:Edit D:Rst");
+    if(app->is_editing) {
+        canvas_draw_str(canvas, 4, 60, "L/R:Field  U/D:Val  OK:Done");
+    } else if(app->alert_active) {
+        canvas_draw_str(canvas, 4, 60, "DONE! OK/Down:Clear Back:Exit");
+    } else if(app->mode == TimerModeCountdown) {
+        canvas_draw_str(canvas, 4, 60, "OK:Run  Up:Edit  Down:Reset");
     } else {
-        canvas_draw_str(canvas, 2, 62, "OK:Run L/R:Mode D:Reset");
+        canvas_draw_str(canvas, 4, 60, "OK:Run  Down:Reset  L/R:Mode");
     }
-
-    furi_mutex_release(app->mutex);
 }
 
-static void timer_clock_input_cb(InputEvent* event, void* ctx) {
-    FuriMessageQueue* queue = ctx;
-    if(event->type == InputTypeShort || event->type == InputTypeRepeat) {
-        furi_message_queue_put(queue, event, 0);
+static void timer_clock_input_callback(InputEvent* event, void* ctx) {
+    TimerClockApp* app = ctx;
+    furi_message_queue_put(app->event_queue, event, FuriWaitForever);
+}
+
+static void timer_clock_adjust_field(TimerClockApp* app, int8_t delta) {
+    uint8_t h = 0, m = 0, s = 0;
+    timer_clock_split_hms(app->preset_seconds, &h, &m, &s);
+
+    if(app->edit_field == EditFieldHours) {
+        int32_t v = (int32_t)h + delta;
+        if(v < 0) v = 99;
+        if(v > 99) v = 0;
+        h = (uint8_t)v;
+    } else if(app->edit_field == EditFieldMinutes) {
+        int32_t v = (int32_t)m + delta;
+        if(v < 0) v = 59;
+        if(v > 59) v = 0;
+        m = (uint8_t)v;
+    } else {
+        int32_t v = (int32_t)s + delta;
+        if(v < 0) v = 59;
+        if(v > 59) v = 0;
+        s = (uint8_t)v;
     }
+
+    app->preset_seconds = timer_clock_combine_hms(h, m, s);
+    app->countdown_seconds = app->preset_seconds;
+}
+
+static TimerClockApp* timer_clock_app_alloc(void) {
+    TimerClockApp* app = malloc(sizeof(TimerClockApp));
+    app->mode = TimerModeCountdown;
+    app->running = false;
+    app->is_editing = false;
+    app->edit_field = EditFieldHours;
+    app->preset_seconds = 60;
+    app->countdown_seconds = app->preset_seconds;
+    app->stopwatch_seconds = 0;
+    app->alert_active = false;
+
+    app->event_queue = furi_message_queue_alloc(8, sizeof(InputEvent));
+    app->view_port = view_port_alloc();
+    view_port_draw_callback_set(app->view_port, timer_clock_draw_callback, app);
+    view_port_input_callback_set(app->view_port, timer_clock_input_callback, app);
+
+    app->gui = furi_record_open(RECORD_GUI);
+    gui_add_view_port(app->gui, app->view_port, GuiLayerFullscreen);
+
+    app->notifications = furi_record_open(RECORD_NOTIFICATION);
+
+    app->tick_timer = furi_timer_alloc(timer_clock_tick_callback, FuriTimerTypePeriodic, app);
+    furi_timer_start(app->tick_timer, furi_kernel_get_tick_frequency());
+
+    return app;
+}
+
+static void timer_clock_app_free(TimerClockApp* app) {
+    furi_timer_stop(app->tick_timer);
+    furi_timer_free(app->tick_timer);
+
+    gui_remove_view_port(app->gui, app->view_port);
+    view_port_free(app->view_port);
+    furi_record_close(RECORD_GUI);
+
+    furi_record_close(RECORD_NOTIFICATION);
+    furi_message_queue_free(app->event_queue);
+    free(app);
 }
 
 int32_t timer_clock_app(void* p) {
     UNUSED(p);
-
-    TimerApp* app = malloc(sizeof(TimerApp));
-    memset(app, 0, sizeof(TimerApp));
-
-    app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
-    app->notifications = furi_record_open(RECORD_NOTIFICATION);
-    app->mode = ModeCountDown;
-    app->preset_seconds = 5U * 60U; /* Default 00:05:00 */
-    app->remaining_ms = app->preset_seconds * 1000U;
-    app->edit_field = EditMinutes;
-
-    FuriMessageQueue* input_queue = furi_message_queue_alloc(16, sizeof(InputEvent));
-
-    ViewPort* view_port = view_port_alloc();
-    view_port_draw_callback_set(view_port, timer_clock_draw_cb, app);
-    view_port_input_callback_set(view_port, timer_clock_input_cb, input_queue);
-
-    Gui* gui = furi_record_open(RECORD_GUI);
-    gui_add_view_port(gui, view_port, GuiLayerFullscreen);
-
-    app->timer = furi_timer_alloc(timer_clock_tick_cb, FuriTimerTypePeriodic, app);
-    furi_timer_start(app->timer, furi_kernel_get_tick_frequency() / (1000U / TICK_MS));
+    TimerClockApp* app = timer_clock_app_alloc();
 
     InputEvent event;
-    bool running_app = true;
+    bool exit_app = false;
 
-    while(running_app) {
-        if(furi_message_queue_get(input_queue, &event, 100) == FuriStatusOk) {
-            furi_mutex_acquire(app->mutex, FuriWaitForever);
+    while(!exit_app) {
+        if(furi_message_queue_get(app->event_queue, &event, FuriWaitForever) == FuriStatusOk) {
+            if(event.type != InputTypeShort && event.type != InputTypeRepeat) {
+                continue;
+            }
 
-            if(event.key == InputKeyBack) {
-                if(app->editing) {
-                    app->editing = false;
-                } else {
-                    running_app = false;
-                }
-            } else if(app->editing) {
-                if(event.key == InputKeyLeft) {
-                    app->edit_field = (app->edit_field + EditCount - 1) % EditCount;
-                } else if(event.key == InputKeyRight) {
-                    app->edit_field = (app->edit_field + 1) % EditCount;
-                } else if(event.key == InputKeyUp) {
+            if(app->is_editing) {
+                switch(event.key) {
+                case InputKeyLeft:
+                    app->edit_field = (app->edit_field + EditFieldCount - 1) % EditFieldCount;
+                    break;
+                case InputKeyRight:
+                    app->edit_field = (app->edit_field + 1) % EditFieldCount;
+                    break;
+                case InputKeyUp:
                     timer_clock_adjust_field(app, 1);
-                } else if(event.key == InputKeyDown) {
+                    break;
+                case InputKeyDown:
                     timer_clock_adjust_field(app, -1);
-                } else if(event.key == InputKeyOk) {
-                    app->editing = false;
+                    break;
+                case InputKeyOk:
+                case InputKeyBack:
+                    app->is_editing = false;
+                    break;
+                default:
+                    break;
                 }
             } else {
-                if(event.key == InputKeyOk) {
-                    if(app->mode == ModeCountDown && app->remaining_ms == 0) {
-                        app->remaining_ms = app->preset_seconds * 1000U;
-                        app->finished = false;
+                switch(event.key) {
+                case InputKeyLeft:
+                case InputKeyRight:
+                    if(!app->running) {
+                        app->mode = (app->mode == TimerModeCountdown) ? TimerModeStopwatch : TimerModeCountdown;
+                        app->alert_active = false;
                     }
-                    app->running = !app->running;
-                } else if(event.key == InputKeyLeft || event.key == InputKeyRight) {
-                    app->running = false;
-                    app->finished = false;
-                    app->mode = (app->mode == ModeCountUp) ? ModeCountDown : ModeCountUp;
-                    if(app->mode == ModeCountDown && app->remaining_ms == 0) {
-                        app->remaining_ms = app->preset_seconds * 1000U;
+                    break;
+                case InputKeyUp:
+                    if(app->mode == TimerModeCountdown && !app->running) {
+                        app->alert_active = false;
+                        app->is_editing = true;
+                        app->edit_field = EditFieldHours;
                     }
-                } else if(event.key == InputKeyUp && app->mode == ModeCountDown) {
+                    break;
+                case InputKeyDown:
                     app->running = false;
-                    app->editing = true;
-                } else if(event.key == InputKeyDown) {
-                    app->running = false;
-                    app->finished = false;
-                    if(app->mode == ModeCountUp) {
-                        app->elapsed_ms = 0;
+                    app->alert_active = false;
+                    if(app->mode == TimerModeCountdown) {
+                        app->countdown_seconds = app->preset_seconds;
                     } else {
-                        app->remaining_ms = app->preset_seconds * 1000U;
+                        app->stopwatch_seconds = 0;
                     }
+                    break;
+                case InputKeyOk:
+                    if(app->alert_active) {
+                        app->alert_active = false;
+                        app->countdown_seconds = app->preset_seconds;
+                    } else if(app->mode == TimerModeCountdown && app->countdown_seconds == 0) {
+                        app->countdown_seconds = app->preset_seconds;
+                        app->running = true;
+                    } else {
+                        app->running = !app->running;
+                    }
+                    break;
+                case InputKeyBack:
+                    exit_app = true;
+                    break;
+                default:
+                    break;
                 }
             }
 
-            furi_mutex_release(app->mutex);
+            view_port_update(app->view_port);
         }
-
-        view_port_update(view_port);
     }
 
-    furi_timer_stop(app->timer);
-    furi_timer_free(app->timer);
-
-    gui_remove_view_port(gui, view_port);
-    view_port_free(view_port);
-    furi_message_queue_free(input_queue);
-
-    furi_record_close(RECORD_GUI);
-    furi_record_close(RECORD_NOTIFICATION);
-    furi_mutex_free(app->mutex);
-    free(app);
-
+    timer_clock_app_free(app);
     return 0;
 }
