@@ -109,11 +109,7 @@ static void timer_clock_tick_callback(void* ctx) {
             app->lead_seconds--;
             if(app->lead_seconds == 0) {
                 app->in_lead = false;
-<<<<<<< HEAD
-                notification_message(app->notifications, &sequence_single_vibro);
-=======
                 notification_message(app->notifications, &sequence_lead_start_beep);
->>>>>>> 7141cff (Add lead-in start beep and vibration)
             }
         } else {
             app->in_lead = false;
@@ -142,22 +138,7 @@ static void timer_clock_draw_callback(Canvas* canvas, void* ctx) {
     TimerClockApp* app = ctx;
 
     canvas_clear(canvas);
-    canvas_set_font(canvas, FontPrimary);
-
-    const char* title = app->in_lead ?
-        "Lead In..." :
-        ((app->mode == TimerModeCountdown) ? "Timer (Down)" : "Timer (Up)");
-    canvas_draw_str(canvas, 4, 12, title);
-
-<<<<<<< HEAD
-    // Show lead-in preset in top-right (selectable while editing)
-=======
->>>>>>> 7141cff (Add lead-in start beep and vibration)
-    char lead_buf[16];
-    snprintf(lead_buf, sizeof(lead_buf), "Lead:%02lus", (unsigned long)app->lead_preset_seconds);
-    canvas_set_font(canvas, FontSecondary);
-    bool edit_lead = app->is_editing && (app->edit_field == EditFieldLead);
-    draw_editable_segment(canvas, 80, 11, 44, 10, lead_buf, edit_lead);
+    canvas_set_color(canvas, ColorBlack);
 
     uint32_t display_sec;
     if(app->in_lead) {
@@ -170,6 +151,31 @@ static void timer_clock_draw_callback(Canvas* canvas, void* ctx) {
 
     uint8_t h = 0, m = 0, s = 0;
     timer_clock_split_hms(display_sec, &h, &m, &s);
+
+    // Full-screen focus mode while running: timer digits only, centered vertically.
+    if(app->running) {
+        canvas_set_font(canvas, FontBigNumbers);
+        char time_buf[16];
+        if(app->in_lead) {
+            snprintf(time_buf, sizeof(time_buf), "%02u", s);
+        } else if(h > 0) {
+            snprintf(time_buf, sizeof(time_buf), "%u:%02u:%02u", h, m, s);
+        } else {
+            snprintf(time_buf, sizeof(time_buf), "%02u:%02u", m, s);
+        }
+        canvas_draw_str_aligned(canvas, 64, 32, AlignCenter, AlignCenter, time_buf);
+        return;
+    }
+
+    canvas_set_font(canvas, FontPrimary);
+    const char* title = (app->mode == TimerModeCountdown) ? "Timer (Down)" : "Timer (Up)";
+    canvas_draw_str(canvas, 4, 12, title);
+
+    char lead_buf[16];
+    snprintf(lead_buf, sizeof(lead_buf), "Lead:%02lus", (unsigned long)app->lead_preset_seconds);
+    canvas_set_font(canvas, FontSecondary);
+    bool edit_lead = app->is_editing && (app->edit_field == EditFieldLead);
+    draw_editable_segment(canvas, 80, 11, 44, 10, lead_buf, edit_lead);
 
     char h_buf[4], m_buf[4], s_buf[4];
     snprintf(h_buf, sizeof(h_buf), "%02u", h);
