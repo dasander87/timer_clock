@@ -16,7 +16,8 @@ typedef enum {
     EditFieldHours = 0,
     EditFieldMinutes = 1,
     EditFieldSeconds = 2,
-    EditFieldCount = 3,
+    EditFieldLead = 3,
+    EditFieldCount = 4,
 } EditField;
 
 typedef struct {
@@ -29,11 +30,14 @@ typedef struct {
     TimerMode mode;
     bool running;
     bool is_editing;
+    bool in_lead;
     EditField edit_field;
 
     uint32_t countdown_seconds;
     uint32_t preset_seconds;
     uint32_t stopwatch_seconds;
+    uint32_t lead_preset_seconds;
+    uint32_t lead_seconds;
     bool alert_active;
 } TimerClockApp;
 
@@ -91,6 +95,20 @@ static void timer_clock_tick_callback(void* ctx) {
         return;
     }
 
+    if(app->in_lead) {
+        if(app->lead_seconds > 0) {
+            app->lead_seconds--;
+            if(app->lead_seconds == 0) {
+                app->in_lead = false;
+                notification_message(app->notifications, &sequence_single_vibro);
+            }
+        } else {
+            app->in_lead = false;
+        }
+        view_port_update(app->view_port);
+        return;
+    }
+
     if(app->mode == TimerModeStopwatch) {
         app->stopwatch_seconds++;
     } else {
@@ -113,12 +131,26 @@ static void timer_clock_draw_callback(Canvas* canvas, void* ctx) {
     canvas_clear(canvas);
     canvas_set_font(canvas, FontPrimary);
 
-    const char* title = (app->mode == TimerModeCountdown) ? "Timer (Down)" : "Timer (Up)";
+    const char* title = app->in_lead ?
+        "Lead In..." :
+        ((app->mode == TimerModeCountdown) ? "Timer (Down)" : "Timer (Up)");
     canvas_draw_str(canvas, 4, 12, title);
 
-    uint32_t display_sec = (app->mode == TimerModeCountdown) ?
-        (app->is_editing ? app->preset_seconds : app->countdown_seconds) :
-        app->stopwatch_seconds;
+    // Show lead-in preset in top-right (selectable while editing)
+    char lead_buf[16];
+    snprintf(lead_buf, sizeof(lead_buf), "Lead:%02lus", (unsigned long)app->lead_preset_seconds);
+    canvas_set_font(canvas, FontSecondary);
+    bool edit_lead = app->is_editing && (app->edit_field == EditFieldLead);
+    draw_editable_segment(canvas, 80, 11, 44, 10, lead_buf, edit_lead);
+
+    uint32_t display_sec;
+    if(app->in_lead) {
+        display_sec = app->lead_seconds;
+    } else if(app->mode == TimerModeCountdown) {
+        display_sec = app->is_editing ? app->preset_seconds : app->countdown_seconds;
+    } else {
+        display_sec = app->stopwatch_seconds;
+    }
 
     uint8_t h = 0, m = 0, s = 0;
     timer_clock_split_hms(display_sec, &h, &m, &s);
@@ -156,7 +188,7 @@ static void timer_clock_draw_callback(Canvas* canvas, void* ctx) {
     } else if(app->mode == TimerModeCountdown) {
         canvas_draw_str(canvas, 4, 60, "OK:Run  Up:Edit  Down:Reset");
     } else {
-        canvas_draw_str(canvas, 4, 60, "OK:Run  Down:Reset  L/R:Mode");
+        canvas_draw_str(canvas, 4, 60, "OK:Run  Up:Lead  Down:Reset");
     }
 }
 
@@ -166,6 +198,15 @@ static void timer_clock_input_callback(InputEvent* event, void* ctx) {
 }
 
 static void timer_clock_adjust_field(TimerClockApp* app, int8_t delta) {
+    if(app->edit_field == EditFieldLead) {
+        int32_t v = (int32_t)app->lead_preset_seconds + delta;
+        if(v < 0) v = 99;
+        if(v > 99) v = 0;
+        app->lead_preset_seconds = (uint32_t)v;
+        app->lead_seconds = app->lead_preset_seconds;
+        return;
+    }
+
     uint8_t h = 0, m = 0, s = 0;
     timer_clock_split_hms(app->preset_seconds, &h, &m, &s);
 
@@ -195,10 +236,13 @@ static TimerClockApp* timer_clock_app_alloc(void) {
     app->mode = TimerModeCountdown;
     app->running = false;
     app->is_editing = false;
+    app->in_lead = false;
     app->edit_field = EditFieldHours;
     app->preset_seconds = 60;
     app->countdown_seconds = app->preset_seconds;
     app->stopwatch_seconds = 0;
+    app->lead_preset_seconds = 0;
+    app->lead_seconds = 0;
     app->alert_active = false;
 
     app->event_queue = furi_message_queue_alloc(8, sizeof(InputEvent));
@@ -247,10 +291,14 @@ int32_t timer_clock_app(void* p) {
             if(app->is_editing) {
                 switch(event.key) {
                 case InputKeyLeft:
-                    app->edit_field = (app->edit_field + EditFieldCount - 1) % EditFieldCount;
+                    if(app->mode == TimerModeCountdown) {
+                        app->edit_field = (app->edit_field + EditFieldCount - 1) % EditFieldCount;
+                    }
                     break;
                 case InputKeyRight:
-                    app->edit_field = (app->edit_field + 1) % EditFieldCount;
+                    if(app->mode == TimerModeCountdown) {
+                        app->edit_field = (app->edit_field + 1) % EditFieldCount;
+                    }
                     break;
                 case InputKeyUp:
                     timer_clock_adjust_field(app, 1);
@@ -272,17 +320,19 @@ int32_t timer_clock_app(void* p) {
                     if(!app->running) {
                         app->mode = (app->mode == TimerModeCountdown) ? TimerModeStopwatch : TimerModeCountdown;
                         app->alert_active = false;
+                        app->in_lead = false;
                     }
                     break;
                 case InputKeyUp:
-                    if(app->mode == TimerModeCountdown && !app->running) {
+                    if(!app->running) {
                         app->alert_active = false;
                         app->is_editing = true;
-                        app->edit_field = EditFieldHours;
+                        app->edit_field = (app->mode == TimerModeCountdown) ? EditFieldHours : EditFieldLead;
                     }
                     break;
                 case InputKeyDown:
                     app->running = false;
+                    app->in_lead = false;
                     app->alert_active = false;
                     timer_clock_set_backlight_lock(app, false);
                     if(app->mode == TimerModeCountdown) {
@@ -290,19 +340,31 @@ int32_t timer_clock_app(void* p) {
                     } else {
                         app->stopwatch_seconds = 0;
                     }
+                    app->lead_seconds = app->lead_preset_seconds;
                     break;
                 case InputKeyOk:
                     if(app->alert_active) {
                         app->alert_active = false;
+                        app->in_lead = false;
                         app->countdown_seconds = app->preset_seconds;
+                        app->lead_seconds = app->lead_preset_seconds;
                         timer_clock_set_backlight_lock(app, false);
-                    } else if(app->mode == TimerModeCountdown && app->countdown_seconds == 0) {
-                        app->countdown_seconds = app->preset_seconds;
+                    } else if(!app->running) {
+                        bool is_fresh = (app->mode == TimerModeCountdown) ?
+                            (app->countdown_seconds == app->preset_seconds || app->countdown_seconds == 0) :
+                            (app->stopwatch_seconds == 0);
+                        if(app->mode == TimerModeCountdown && app->countdown_seconds == 0) {
+                            app->countdown_seconds = app->preset_seconds;
+                        }
+                        if(is_fresh && app->lead_preset_seconds > 0) {
+                            app->lead_seconds = app->lead_preset_seconds;
+                            app->in_lead = true;
+                        }
                         app->running = true;
                         timer_clock_set_backlight_lock(app, true);
                     } else {
-                        app->running = !app->running;
-                        timer_clock_set_backlight_lock(app, app->running);
+                        app->running = false;
+                        timer_clock_set_backlight_lock(app, false);
                     }
                     break;
                 case InputKeyBack:
