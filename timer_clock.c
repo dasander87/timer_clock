@@ -41,6 +41,15 @@ typedef struct {
     bool alert_active;
 } TimerClockApp;
 
+static const NotificationSequence sequence_lead_start_beep = {
+    &message_vibro_on,
+    &message_note_c6,
+    &message_delay_100,
+    &message_sound_off,
+    &message_vibro_off,
+    NULL,
+};
+
 static void draw_editable_segment(
     Canvas* canvas,
     uint8_t x,
@@ -100,7 +109,11 @@ static void timer_clock_tick_callback(void* ctx) {
             app->lead_seconds--;
             if(app->lead_seconds == 0) {
                 app->in_lead = false;
+<<<<<<< HEAD
                 notification_message(app->notifications, &sequence_single_vibro);
+=======
+                notification_message(app->notifications, &sequence_lead_start_beep);
+>>>>>>> 7141cff (Add lead-in start beep and vibration)
             }
         } else {
             app->in_lead = false;
@@ -136,7 +149,10 @@ static void timer_clock_draw_callback(Canvas* canvas, void* ctx) {
         ((app->mode == TimerModeCountdown) ? "Timer (Down)" : "Timer (Up)");
     canvas_draw_str(canvas, 4, 12, title);
 
+<<<<<<< HEAD
     // Show lead-in preset in top-right (selectable while editing)
+=======
+>>>>>>> 7141cff (Add lead-in start beep and vibration)
     char lead_buf[16];
     snprintf(lead_buf, sizeof(lead_buf), "Lead:%02lus", (unsigned long)app->lead_preset_seconds);
     canvas_set_font(canvas, FontSecondary);
